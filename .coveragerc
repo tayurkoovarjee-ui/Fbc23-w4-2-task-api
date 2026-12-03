@@ -1,0 +1,14 @@
+# What counts as "my code" for the coverage number.
+[run]
+# Measure the application package only. This is what leaves out, on purpose:
+#   tests/       the tests themselves (the brief says not to count them)
+#   migrations/  Alembic migration scripts (the brief says not to count them)
+#   scripts/     seed.py and start.sh: one-off helpers, not part of the running API
+# Nothing inside app/ is excluded.
+source = app
+
+[report]
+# The floor. Below this, `pytest` exits with an error, so the build fails.
+fail_under = 80
+show_missing = True
+skip_empty = True
