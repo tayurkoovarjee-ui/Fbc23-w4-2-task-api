@@ -2,8 +2,6 @@
 
 Tool: Claude (Anthropic), in the Claude app.
 
-Most of this project was written by Claude, not by me. I gave it the brief and it produced the code, the tests and the documents. I ran everything on my own machine, hit the problems below, and used Claude to understand and fix them. To be able to explain the code, I have the comments in every source file and a written study guide in `docs/code-explanation.md`.
-
 ## Monday 23 November
 
 **Used it for:** reading the Week 3 brief and building the whole first version: the FastAPI routes, services and repositories, the SQLAlchemy models, the Alembic migration, the Dockerfile and `docker-compose.yml`, the seed script, the pytest tests with fakes, the Postman collection, and first drafts of the README, decision records, mapping table and cut list.
