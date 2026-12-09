@@ -71,11 +71,11 @@ The task list is paged. It starts at 5 tasks a page, with **Previous** and **Nex
 
 **The API** can be tried from `/docs`. Register, sign in, copy the `access_token` from the response, click **Authorize** and paste it. After that every task endpoint works.
 
-**Postman**: import `postman/task-api.postman_collection.json` and run the whole collection from top to bottom, with the API already running. It has 31 requests and 53 tests. Every endpoint has a success test and most have a failure test. The requests depend on each other (the token and the task id are saved by earlier ones), so run the whole collection rather than single requests.
+**Postman**: import `postman/task-api.postman_collection.json` and run the whole collection from top to bottom, with the API already running. It has 34 requests and 61 tests (Week 5 added a fresh `Idempotency-Key` to every create, and requests for the repeat, the 422 and the missing header). Every endpoint has a success test and most have a failure test. The requests depend on each other (the token and the task id are saved by earlier ones), so run the whole collection rather than single requests.
 
 ## Tests
 
-285 tests in three folders. The number passing is printed at the end of every pytest run. The plan, written before the code and updated since, is in [docs/test-plan.md](docs/test-plan.md).
+381 tests in three folders. The number passing is printed at the end of every pytest run. The plan, written before the code and updated since, is in [docs/test-plan.md](docs/test-plan.md).
 
 | Folder | Kind | Database? | What it covers |
 |---|---|---|---|
@@ -146,8 +146,8 @@ app/services/task_service.py       48      1    98%   78
 app/repositories/users.py          27      3    89%   25-29
 app/web/routes.py                 142     15    89%   50, 58-60, 66-68, 73, 177-183, 196-197, 203-204, 208
 ...
-TOTAL                             817     25    97%
-Required test coverage of 80.0% reached. Total coverage: 96.76%
+TOTAL                            2365     65    97%
+Required test coverage of 80.0% reached. Total coverage: 97.28%
 ```
 
 - **Stmts** is the number of lines that can run, **Miss** is how many no test ran, **Missing** lists those line numbers.
@@ -178,6 +178,65 @@ For each row, I changed one thing in the code, ran the whole suite, saw which te
 | 7 | The due date was checked on every update, even when unchanged | `test_e5_sending_the_same_past_due_date_again_is_not_a_change` (unit) and `test_e5_the_edit_form_style_update_works_on_a_late_task` (API) | The "unless the due date is not being changed" clause. The web edit form resends the old date every time, so this would have broken editing any late task. |
 | 8 | `/tasks/overdue` and `/tasks/summary` declared below `/tasks/{task_id}` | 7 tests (all the NR-3 and NR-4 API tests) | FastAPI tries routes in order, so "overdue" was read as a task id and answered 400. The order of the routes is part of the behaviour. |
 
+## Concurrency (Week 5)
+
+Two things can go wrong that never show up when you try the API by hand: the same request arriving twice, and two requests changing the same task at the same moment. This section explains why each matters, how I fixed it, and how I know the tests are any good. The decisions are written up in [0007](docs/decisions/0007-idempotent-create.md) and [0008](docs/decisions/0008-safe-updates.md).
+
+### Why idempotent create matters
+
+**What goes wrong without it.** Someone taps "Add task" on a bad connection. The server makes the task, but the reply never gets back, so the app shows an error. They tap again, or the app retries by itself. Now there are two tasks, and nothing in the API can tell they were meant to be one. In a task list that is a nuisance, because the person has to find the copy and delete it. In anything that costs money or uses up something limited, it is a real loss.
+
+**A real example.** Card payments. A till sends a charge of R450 to the bank and the connection drops before the answer comes back. The till cannot know whether the charge went through, so it sends it again. Without a key the bank charges the card twice, and the customer has to phone to get the money back. This is why Stripe asks for an idempotency key on every charge. Booking systems have the same problem: a retried booking request takes two seats, and the second seat is one nobody else can buy.
+
+**Why it is hard to notice.** When I click the button myself, I click once and the network works, so the request only ever arrives once. An ordinary test sends one request and checks one task. The bug needs the same request twice, and the worst version needs both to arrive within a few milliseconds of each other, before the first has finished. No person clicks that fast, and a test that sends its requests one after the other never produces it either. It can sit in code for months and then show up on the one day the network is slow.
+
+**Why I fixed it this way.** I made the key part of the database, not part of the Python. The first thing a create does is try to insert the key into a table where `(user_id, key)` is the primary key. If another request is doing the same at that moment, the database makes this one wait until the other is finished, so only one of them goes on to make the task. The task, the key and a copy of the answer are saved in one transaction, so a failure part way through leaves nothing behind. The ways I did not choose: looking the key up first and inserting it afterwards (two requests can both see "not used", which is exactly the bug), a lock in Python (only works inside one process), and Redis (a second system, and the key and the task could disagree after a crash). The full reasons are in decision record 0007.
+
+### Why safe update matters
+
+**What goes wrong without it.** Two requests each read the task, work out the new values and write them back. If they overlap, the second write replaces the first, and the first change is gone. Both clients got a 200, so neither knows anything was lost. In my tests the unprotected code answered all 25 simultaneous updates with a 200 and still ended at revision 5, 6 or 7 where it should have been 26, so about 20 of the 25 changes had been thrown away.
+
+**A real example.** A bank balance. Two deposits of R100 arrive at the same moment. Each reads the balance (R1,000), adds R100 and writes R1,100. The account should have R1,200 and has R1,100, and a deposit has disappeared with no error anywhere. Stock counts do the same thing: two shop assistants sell the last item at the same moment, both see "1 left", and the shop has sold something it does not have.
+
+**Why it is hard to notice.** Every request returns 200, so there is no error to find. By hand I am only one person, so my updates never overlap. A normal test sends one update and checks it. The only trace is a change that quietly is not there, and nobody looks for something that is missing. It shows up weeks later as a customer saying "I changed that and it went back".
+
+**Why I fixed it this way.** The update locks the task's row (`SELECT ... FOR UPDATE`), checks the rules against the task as it is at that moment, writes only the fields that were sent, adds 1 to the revision, reads the result back and then commits. A second update to the same task waits for the lock, and then reads the new state, so nothing is overwritten and the revisions come out as 2, 3, 4 with no gaps and no repeats. The ways I did not choose: optimistic locking with a retry loop (more code, and it can fail a client that did nothing wrong), a single `SET revision = revision + 1` with no lock (counts correctly but the rule "done cannot go back to todo" could still be beaten by a request arriving in between), and `SERIALIZABLE` transactions (more machinery for the same result). "Winning" means the request with the higher revision, which is the one the lock let in last. Details are in decision record 0008.
+
+### How I know the tests are good
+
+These tests need the real database, so they are in `tests/api/` and use PostgreSQL. They send requests at the same moment with threads that wait at a barrier and are all let go together (`tests/api/concurrency.py`). `tests/api/test_concurrency_helper.py` checks that the requests overlap on the server: the test setup counts how many requests are in progress at once, and the test fails if the peak is not at least 5.
+
+**Bug first.** I built both features without the protection (look the key up, then make the task, then save the key; read the task, add 1 in Python, write it back), wrote all the tests, and committed that with the tests failing. The next commit adds the lock and the key claim, and the same tests pass. Both commits are in the pull request.
+
+**How reliable each test is.** Each concurrency test was run 20 times on the unprotected code and 20 times on the fixed code, with `python scripts/repeat_tests.py 20 <tests>`. The number is how many of the 20 runs failed. (Measured in a Linux container with PostgreSQL 16, 25 requests at a time for U-5 and 40 to 50 for the ones that use several tasks or keys.)
+
+| Scenario | Test | Unprotected code | Fixed code |
+|---|---|---|---|
+| IK-5 | `test_c7_a_create_that_fails_part_way_leaves_no_task_and_no_key` | 20 | 0 |
+| IK-2 | `test_c9_same_moment_same_key_makes_exactly_one_task` | 20 | 0 |
+| IK-3 | `test_c10_same_moment_same_key_different_content_one_wins_and_the_rest_are_refused` | 20 | 0 |
+| IK-2 (control) | `test_c11_same_moment_different_keys_makes_one_task_each` | 0 | 0 |
+| IK-4 | `test_c12_same_moment_two_users_same_key_makes_one_task_each` | 20 | 0 |
+| UP-3 (U-5) | `test_u5_25_updates_at_the_same_moment_none_is_lost` | 20 | 0 |
+| UP-3 | `test_u5b_the_response_shows_the_revision_that_request_created_not_a_later_one` | 20 | 0 |
+| UP-3 (U-6) | `test_u6_a_title_change_and_a_status_change_at_the_same_moment_both_stay` | 20 | 0 |
+| UP-3 | `test_when_requests_change_the_same_field_the_highest_revision_wins` | 20 | 0 |
+| UP-3 and FR-8 | `test_done_cannot_be_reopened_even_when_the_done_arrives_at_the_same_moment` | 20 | 0 |
+| UP-4 (U-8) | `test_u8_requests_with_the_same_expected_revision_exactly_one_succeeds` | 20 | 0 |
+| UP-3 and UP-4 | `test_updates_with_and_without_expected_revision_mix_safely` | 20 | 0 |
+
+C-11 is on purpose a test that passes both ways. It checks that the protection does not make unrelated requests wait for each other or merge them, so it is a control, not a bug catcher. The first version of four of the tests (C-9, U-6, U-8 and the one about reopening a done task) failed on the unprotected code only 12, 19, 19 and 19 times out of 20, because one pair of requests can get lucky and not overlap. I changed them to race many keys or tasks at once, and after that they failed 20 out of 20. The scenarios that do not need requests at the same moment (C-1 to C-6, C-8, U-1 to U-4, U-7) also pass on the unprotected code, because they are rules and not races.
+
+**What the tests cannot show.** They show the code is safe on one PostgreSQL server with the default isolation level (read committed) and with the requests coming from threads in one test process. They do not show it for a database with replicas, or for a different isolation level, and 25 requests is not the same as real load.
+
+### Run it yourself
+
+```
+python scripts/repeat_tests.py 20 tests/api/test_safe_update.py tests/api/test_idempotent_create.py -k "same_moment or u5 or u6 or u8 or c7 or highest or reopened or mix"
+```
+
+It needs `TEST_DATABASE_URL`, as in "Run the tests on your machine". To see a test fail on the unprotected code, put the repository methods `add_once` and `update` from the first commit back and run it again.
+
 ## Configuration
 
 Everything that changes between machines is an environment variable. `.env.example` is committed. `.env` is not.
@@ -201,13 +260,13 @@ If a required value is missing, the API stops at startup and names it.
 | GET | `/health` | no | FR-9 |
 | POST | `/auth/register` | no | FR-1 |
 | POST | `/auth/login` | no | FR-2 |
-| POST | `/tasks` | yes | FR-3 |
+| POST | `/tasks` | yes | FR-3, IK-1 to IK-5 (needs an `Idempotency-Key` header) |
 | GET | `/tasks?status=&limit=&offset=` | yes | FR-4, NR-1 |
 | GET | `/tasks/cursor?status=&limit=&cursor=` | yes | extra: paging for long lists |
 | GET | `/tasks/overdue` | yes | NR-3 |
 | GET | `/tasks/summary` | yes | NR-4 |
 | GET | `/tasks/{id}` | yes | FR-5 |
-| PATCH | `/tasks/{id}` | yes | FR-6, FR-8 |
+| PATCH | `/tasks/{id}` | yes | FR-6, FR-8, UP-1 to UP-4 |
 | DELETE | `/tasks/{id}` | yes | FR-7 |
 
 Send the token as `Authorization: Bearer <token>`.
@@ -248,7 +307,17 @@ Send the token as `Authorization: Bearer <token>`.
 - **Paging in the web app** (not part of the brief). `GET /app` takes `per_page` (5, 10, 20, 30 and on by tens up to 100), the existing `status`, `q` and `sort`, and one of `after` or `before`, which are cursors the Next and Previous links fill in, for example `/app?status=done&per_page=20&after=...`. A `per_page` that is not on the list becomes 5, and a cursor that is junk, or was made under another sort, or that points past the end, shows the first page. The page quietly corrects these where the API returns a 400. The cursor holds the sort, the value and the id of one task. It is unsigned, and every query filters on the signed-in user.
 - **NR-5** (limiting sign-in attempts, the stretch goal) was not attempted.
 
-Status codes: 201 created, 200 ok, 204 deleted, 400 invalid input, 401 missing or bad token or wrong credentials, 404 not found (also for another user's task), 409 conflict (email already registered, or a done task moved back to todo), 503 database unreachable.
+**New in Week 5** (the full story is in [Concurrency](#concurrency-week-5) below)
+
+- **`POST /tasks` needs an `Idempotency-Key` header** with a UUID in it. The client makes up a new one for each task it wants to create and sends the same one again if it has to retry. A missing header, or one that is not a UUID, is a 400. Sending the same key again with the same content gives back the first answer (same status, same body, same `Location`) and makes no new task. The same key with different content is a 422. Two users can use the same key. Keys are remembered for 24 hours.
+  ```
+  curl -X POST localhost:8000/tasks -H "Authorization: Bearer <token>" -H "Idempotency-Key: 6f1d1c1e-6a1b-4a0c-9f43-2d7f2f6f1c11" -H "Content-Type: application/json" -d '{"title": "Pay rent"}'
+  ```
+- **Every task has a `revision`.** It is 1 when the task is created and goes up by exactly 1 on every successful update, however many fields the update changed. It is in every response that returns a task.
+- **`PATCH /tasks/{id}`** can change `title`, `description`, `status` and `due_date`, any one or any mix. Fields you leave out are not touched. To clear a description, send `"description": null`. A request that sends none of the four is a 400.
+- **`expected_revision`** (optional, in the PATCH body): "only change this task if it is still at this revision". If it has moved on, the answer is a 409 and nothing changes.
+
+Status codes: 201 created, 200 ok, 204 deleted, 400 invalid input, 401 missing or bad token or wrong credentials, 404 not found (also for another user's task), 409 conflict (email already registered, a done task moved back to todo, or a stale `expected_revision`), 422 an `Idempotency-Key` used again with different content, 503 database unreachable.
 
 Validation errors name each bad field:
 
@@ -289,11 +358,11 @@ app/
   middleware.py       request logging
   web/                the web app: routes, templates, stylesheet
 migrations/           Alembic migrations
-scripts/              seed.py, seed_bulk.py, start.sh
+scripts/              seed.py, seed_bulk.py, repeat_tests.py (runs tests many times), start.sh
 tests/
   unit/               service tests (fake repository, fake clock)
   edge/               HTTP tests with fakes, no database
-  api/                HTTP tests against a real PostgreSQL
+  api/                HTTP tests against a real PostgreSQL (concurrency.py sends requests at the same moment)
   fakes.py            the fakes
 scripts/run-tests.sh  what the Docker build runs
 .coveragerc           what coverage measures, and the 80% floor
@@ -308,7 +377,7 @@ docker-compose.yml
 
 The schema comes from Alembic migrations in `migrations/versions/`. `scripts/start.sh` runs `alembic upgrade head` before it starts the server, and if a migration fails the container exits instead of serving requests.
 
-Migration `0002` replaces the `(user_id, due_date)` index with `(user_id, due_date, id)`, which matches the order the task list is read in and is what cursor paging relies on. Migration `0003` adds `(user_id, created_at, id)` for the web page's default newest-first order. The title and status sorts have no index of their own, and the search uses `ILIKE`, so those two scan the user's rows; that is fine for one person's tasks.
+Migration `0002` replaces the `(user_id, due_date)` index with `(user_id, due_date, id)`, which matches the order the task list is read in and is what cursor paging relies on. Migration `0003` adds `(user_id, created_at, id)` for the web page's default newest-first order. Migration `0004` (Week 5) adds `tasks.revision` (existing tasks get 1) and the `idempotency_keys` table. The title and status sorts have no index of their own, and the search uses `ILIKE`, so those two scan the user's rows; that is fine for one person's tasks.
 
 The rules are also in the database, not only in Python: the status check, the not-blank title check, the unique email and the foreign key from tasks to users.
 
@@ -369,6 +438,6 @@ All in `docs/`:
 
 - `walkthrough.md`: the project in build order, with what to check at each stage
 - `mapping-table.md`: Week 2 (Express) compared with Week 3 (FastAPI)
-- `decisions/`: why Docker, Postgres, migrations, auth, errors and the web app were done the way they were
+- `decisions/`: why Docker, Postgres, migrations, auth, errors and the web app were done the way they were, and (0007 and 0008) how idempotent create and safe update work
 - `cut-list.md`: what gets dropped first if time runs out
 - `ai-log.md`: the AI use log

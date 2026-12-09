@@ -273,53 +273,186 @@ class SqlTaskRepository:
             TaskRow.status != TaskStatus.done.value,
         ]
 
+    # ======================================================================================
+    # IDEMPOTENT CREATE  (IK-2 to IK-5)            <- the part to explain when presenting
+    #
+    # THE PROBLEM: the same create request can arrive twice (a retry after a dropped
+    # connection), and the two copies can even arrive at the same moment. Only one task
+    # may be made.
+    #
+    # THE BUG THIS REPLACES: look the key up -> "not used" -> make the task -> save the key.
+    # Two requests can both look before either has saved, both see "not used", and both make
+    # a task. The gap between the look and the save is the whole bug.
+    #
+    # THE FIX, in four steps (each one is marked below):
+    #   1. CLAIM the key first, with one statement that cannot be beaten (INSERT ... ON
+    #      CONFLICT DO NOTHING on the primary key (user_id, key)).
+    #   2. If we did not get it, someone else has it: read their saved answer and return that.
+    #   3. If we got it, make the task.
+    #   4. Save the answer with the key and COMMIT once, so task and key appear together.
+    #
+    # WHY IT IS SAFE: the database only allows one row per (user_id, key). A second request
+    # claiming the same key WAITS until the first one finishes. Then it either finds the
+    # finished row (the first committed) or gets the key itself (the first rolled back).
+    # ======================================================================================
     def add_once(
         self, user_id: int, key: UUID, fingerprint: str, new: NewTask, before_create: Callable[[], None]
     ) -> CreateOutcome:
-        # NOT PROTECTED. Looks the key up first, and saves it after the task is made. It reads
-        # correctly one request at a time, and it is wrong when two arrive together.
         session = self._session
-        session.execute(  # expired keys count as unused (a feature, not the protection)
-            delete(IdempotencyKeyRow).where(
-                IdempotencyKeyRow.user_id == user_id,
-                IdempotencyKeyRow.key == key,
-                IdempotencyKeyRow.created_at < func.now() - KEY_LIFETIME,
-            )
-        )
-        saved = session.execute(
-            select(IdempotencyKeyRow.fingerprint, IdempotencyKeyRow.response).where(
-                IdempotencyKeyRow.user_id == user_id, IdempotencyKeyRow.key == key
-            )
-        ).first()
-        if saved is not None:
-            if saved.fingerprint != fingerprint:
-                return CreateOutcome(task=None, mismatch=True)
-            return CreateOutcome(task=_from_snapshot(saved.response), replayed=True)
-        before_create()
-        task = self.add(user_id, new)  # commits the task
-        session.add(
-            IdempotencyKeyRow(
-                user_id=user_id, key=key, fingerprint=fingerprint, status_code=201, response=_snapshot(task)
-            )
-        )
-        session.commit()  # a second commit: the task and the key are saved separately
-        return CreateOutcome(task=task)
+        # Two requests with the same key can arrive at the same moment, and so can a repeat that
+        # arrives just as the first attempt is rolling back. The loop is for the rare case where
+        # the saved row disappears between two steps (see below). It almost never goes round twice.
+        for _ in range(3):
+            try:
+                # (0) EXPIRY. Not part of the race fix, it is the 24 hour rule. A key older than its
+                # lifetime counts as unused. Removing it here, in the same
+                # transaction as the rest, means there is no clean-up job to run.
+                session.execute(
+                    delete(IdempotencyKeyRow).where(
+                        IdempotencyKeyRow.user_id == user_id,
+                        IdempotencyKeyRow.key == key,
+                        IdempotencyKeyRow.created_at < func.now() - KEY_LIFETIME,
+                    )
+                )
+                # (1) CLAIM THE KEY. This single statement is what makes the whole thing safe. The primary
+                # key (user_id, key) lets only one row exist. If another transaction is claiming the
+                # same key right now, this statement WAITS until that one commits (then it inserts
+                # nothing) or rolls back (then it inserts). Checking first and inserting after would
+                # leave a gap where two requests both see "unused".
+                # What the pieces mean: values(...) is the row we want to own. on_conflict_do_nothing()
+                # means "if (user_id, key) already exists, do not fail and do not change it". returning()
+                # gives us a row back only if WE inserted, so `claimed` is None when someone else owns it.
+                # response={} is a placeholder, filled in at step 4 before we commit.
+                claimed = session.execute(
+                    pg_insert(IdempotencyKeyRow)
+                    .values(user_id=user_id, key=key, fingerprint=fingerprint, status_code=201, response={})
+                    .on_conflict_do_nothing()
+                    .returning(IdempotencyKeyRow.key)
+                ).first()
 
+                if claimed is None:
+                    # (2) NOT OURS. Someone else already made this key. Read what they saved. This is a new statement,
+                    # so it sees their committed row.
+                    # Two outcomes: same fingerprint = the same request again, so give the old answer back (IK-2).
+                    # Different fingerprint = same key, other content, so refuse it (IK-3, becomes a 422).
+                    saved = session.execute(
+                        select(IdempotencyKeyRow.fingerprint, IdempotencyKeyRow.response).where(
+                            IdempotencyKeyRow.user_id == user_id, IdempotencyKeyRow.key == key
+                        )
+                    ).first()
+                    session.rollback()  # nothing to keep; ends the transaction
+                    if saved is None:
+                        continue  # it was removed (expired) in the meantime: try again from the top
+                    if saved.fingerprint != fingerprint:
+                        return CreateOutcome(task=None, mismatch=True)
+                    return CreateOutcome(task=_from_snapshot(saved.response), replayed=True)
+
+                # (3) OURS. We own the key, so we are the only request that may make this task. Anything that
+                # goes wrong from here rolls the claim back too (IK-5), because the claim is not committed yet.
+                # before_create() is the due date rule from the service. If it raises, nothing is saved,
+                # so a refused request does not use up the key and the client can fix it and retry.
+                before_create()
+                row = TaskRow(
+                    user_id=user_id,
+                    title=new.title,
+                    description=new.description,
+                    due_date=new.due_date,
+                    status=new.status.value,
+                )
+                session.add(row)
+                session.flush()
+                session.refresh(row)  # the id, the timestamps and revision 1, from the database
+                task = _to_task(row)
+                # (4) SAVE THE ANSWER WITH THE KEY. A copy of the response, so a repeat gets the ORIGINAL answer
+                # (same id, same revision) even if the task has been changed since (test C-2).
+                session.execute(
+                    IdempotencyKeyRow.__table__.update()
+                    .where(IdempotencyKeyRow.user_id == user_id, IdempotencyKeyRow.key == key)
+                    .values(response=_snapshot(task))
+                )
+                # ONE commit for everything. The key row and the task row become visible to other requests at
+                # the same instant. There is no moment where the key exists without the task, or the task
+                # without the key (the second commit in the unprotected version is exactly that gap).
+                session.commit()
+                return CreateOutcome(task=task)
+            except BaseException:
+                # ANY failure (a refused request, a database error) undoes the claim and the task together.
+                # That is test C-7: a create that fails part way leaves no task and no key.
+                session.rollback()
+                raise
+        raise RuntimeError("could not settle an Idempotency-Key after 3 tries")  # pragma: no cover
+
+    # ======================================================================================
+    # SAFE UPDATE  (UP-2, UP-3, UP-4)              <- the part to explain when presenting
+    #
+    # THE PROBLEM: two requests change the same task at the same moment. If each one reads
+    # the task, works out the new values and writes them back, the second write silently
+    # replaces the first. Both clients get a 200 and a change has vanished.
+    #
+    # THE BUG THIS REPLACES: read the task -> add 1 to the revision in Python -> write it.
+    # Two requests can both read revision 4 and both write revision 5.
+    #
+    # THE FIX, in six steps (marked below):
+    #   1. LOCK the task's row (SELECT ... FOR UPDATE). Anyone else updating it now waits.
+    #   2. CHECK the rules against the task as it is right now (the `check` function).
+    #   3. WRITE only the fields that were sent.
+    #   4. ADD 1 to the revision.
+    #   5. READ the result back while still holding the lock.
+    #   6. COMMIT, which releases the lock and lets the next request in.
+    #
+    # WHY IT IS SAFE: the requests form a queue. The second one waits for the lock, and when it
+    # gets in it reads the first one's committed result, so it sees revision 5 and writes 6.
+    # The revision numbers come out 2, 3, 4, 5 with no gaps and no repeats. The request that
+    # is last in the queue has the highest revision, so its values are the final ones ("winning").
+    # ======================================================================================
     def update(
         self, user_id: int, task_id: int, changes: dict[str, Any], check: Callable[[Task], None]
     ) -> Task | None:
-        # NOT PROTECTED. Reads the task, works out the new revision in Python, and writes it back.
-        # Two requests can read the same revision and both write the same next one.
-        row = self._find(user_id, task_id)
-        if row is None:
-            return None
-        check(_to_task(row))
-        for field, value in changes.items():
-            setattr(row, field, value.value if isinstance(value, TaskStatus) else value)
-        row.revision = row.revision + 1
-        self._session.commit()
-        self._session.refresh(row)
-        return _to_task(row)
+        session = self._session
+        try:
+            # (1) LOCK THE ROW. FOR UPDATE makes any other update to this task wait here until we commit,
+            # and it returns the newest committed version once we get our turn (populate_existing makes
+            # sure we do not reuse an older copy this session might hold). So the checks below, the
+            # new values and the new revision are all worked out from the real current state.
+            # The where() has user_id too, so another user's task is "not found", the same as a missing one.
+            row = session.scalars(
+                select(TaskRow)
+                .where(TaskRow.id == task_id, TaskRow.user_id == user_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            ).first()
+            if row is None:
+                session.rollback()  # nothing to change; ends the transaction (the service turns None into a 404)
+                return None
+            # (2) CHECK THE RULES, INSIDE THE LOCK. `check` is handed in by the service. It holds the
+            # expected_revision test (UP-4, a 409), the "done cannot go back to todo" rule (FR-8) and the
+            # due date rule. Because it runs while we hold the lock, it looks at the task as it is NOW. If
+            # the rules were checked before the lock, another request could change the task in between
+            # and the rule would be checked against an old version.
+            check(_to_task(row))  # raises to refuse: rules, or an expected revision that is stale
+            # (3) WRITE ONLY WHAT WAS SENT. Only the fields in "changes" are set, which is what makes it partial.
+            # A field that is not sent is not written, so another request's change to it is not undone
+            # (test U-6: a title change and a status change at the same moment both stay).
+            for field, value in changes.items():
+                setattr(row, field, value.value if isinstance(value, TaskStatus) else value)
+            # (4) ADD 1 TO THE REVISION. Safe in Python here, and only here, because we hold the lock: nobody
+            # else can change the row between our read and our write. Without the lock this exact line is
+            # the bug. Exactly 1, however many fields changed (UP-2).
+            row.revision = row.revision + 1
+            session.flush()  # send the UPDATE to the database now (still inside the transaction, lock still held)
+            # Read the result back BEFORE committing. Afterwards another update could slip in, and
+            # this response would show its revision instead of ours (UP-3, last bullet).
+            # (5) READ THE RESULT BACK, STILL INSIDE THE LOCK.
+            session.refresh(row)
+            task = _to_task(row)
+            # (6) COMMIT. This writes our changes and releases the lock, so the next waiting request can go.
+            session.commit()
+            return task
+        except BaseException:
+            # A refused update (a 409 or a 400 from check) or any error ends up here: undo everything and
+            # release the lock. The task and its revision are exactly as they were (test U-3).
+            session.rollback()
+            raise
 
     def delete(self, user_id: int, task_id: int) -> bool:
         # The user_id condition means someone else's task simply matches nothing.
