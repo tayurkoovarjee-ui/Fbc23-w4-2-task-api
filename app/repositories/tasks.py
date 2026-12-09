@@ -1,11 +1,17 @@
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import case, delete, func, literal, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus
-from app.models import TaskRow
+from app.domain import CreateOutcome, Cursor, NewTask, Ordering, Position, Task, TaskStatus
+from app.models import IdempotencyKeyRow, TaskRow
+
+# How long a used key is remembered (decision record 0008). After this it is as if it was never used.
+KEY_LIFETIME = timedelta(hours=24)
 
 
 # Status sorts in this order (not alphabetically), the same as the status menu on the page.
@@ -41,6 +47,36 @@ def _to_task(row: TaskRow) -> Task:
         status=TaskStatus(row.status),  # the database stores text, the app uses the enum
         created_at=row.created_at,
         updated_at=row.updated_at,
+        revision=row.revision,
+    )
+
+
+def _snapshot(task: Task) -> dict:
+    """A task as JSON, to be saved with its Idempotency-Key and shown again on a repeat."""
+    return {
+        "id": task.id,
+        "user_id": task.user_id,
+        "title": task.title,
+        "description": task.description,
+        "due_date": task.due_date.isoformat() if task.due_date else None,
+        "status": task.status.value,
+        "created_at": task.created_at.isoformat(),
+        "updated_at": task.updated_at.isoformat(),
+        "revision": task.revision,
+    }
+
+
+def _from_snapshot(data: dict) -> Task:
+    return Task(
+        id=data["id"],
+        user_id=data["user_id"],
+        title=data["title"],
+        description=data["description"],
+        due_date=date.fromisoformat(data["due_date"]) if data["due_date"] else None,
+        status=TaskStatus(data["status"]),
+        created_at=datetime.fromisoformat(data["created_at"]),
+        updated_at=datetime.fromisoformat(data["updated_at"]),
+        revision=data["revision"],
     )
 
 
@@ -237,13 +273,50 @@ class SqlTaskRepository:
             TaskRow.status != TaskStatus.done.value,
         ]
 
-    def update(self, user_id: int, task_id: int, changes: dict[str, Any]) -> Task | None:
+    def add_once(
+        self, user_id: int, key: UUID, fingerprint: str, new: NewTask, before_create: Callable[[], None]
+    ) -> CreateOutcome:
+        # NOT PROTECTED. Looks the key up first, and saves it after the task is made. It reads
+        # correctly one request at a time, and it is wrong when two arrive together.
+        session = self._session
+        session.execute(  # expired keys count as unused (a feature, not the protection)
+            delete(IdempotencyKeyRow).where(
+                IdempotencyKeyRow.user_id == user_id,
+                IdempotencyKeyRow.key == key,
+                IdempotencyKeyRow.created_at < func.now() - KEY_LIFETIME,
+            )
+        )
+        saved = session.execute(
+            select(IdempotencyKeyRow.fingerprint, IdempotencyKeyRow.response).where(
+                IdempotencyKeyRow.user_id == user_id, IdempotencyKeyRow.key == key
+            )
+        ).first()
+        if saved is not None:
+            if saved.fingerprint != fingerprint:
+                return CreateOutcome(task=None, mismatch=True)
+            return CreateOutcome(task=_from_snapshot(saved.response), replayed=True)
+        before_create()
+        task = self.add(user_id, new)  # commits the task
+        session.add(
+            IdempotencyKeyRow(
+                user_id=user_id, key=key, fingerprint=fingerprint, status_code=201, response=_snapshot(task)
+            )
+        )
+        session.commit()  # a second commit: the task and the key are saved separately
+        return CreateOutcome(task=task)
+
+    def update(
+        self, user_id: int, task_id: int, changes: dict[str, Any], check: Callable[[Task], None]
+    ) -> Task | None:
+        # NOT PROTECTED. Reads the task, works out the new revision in Python, and writes it back.
+        # Two requests can read the same revision and both write the same next one.
         row = self._find(user_id, task_id)
         if row is None:
             return None
-        # Only the fields in "changes" are set, which is what makes it partial.
+        check(_to_task(row))
         for field, value in changes.items():
             setattr(row, field, value.value if isinstance(value, TaskStatus) else value)
+        row.revision = row.revision + 1
         self._session.commit()
         self._session.refresh(row)
         return _to_task(row)

@@ -4,7 +4,7 @@ business rule runs (validation at the edge)."""
 from datetime import date, datetime
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StringConstraints, field_validator, model_validator
 
 from app.domain import TaskStatus
 
@@ -61,6 +61,17 @@ class TaskUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=2000)
     due_date: date | None = None
     status: TaskStatus | None = None
+    # UP-4 (optional). "Only change the task if it is still at this revision." It is not a task
+    # field: it says nothing about what to change, so it does not count as something to update.
+    expected_revision: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def something_to_change(self):
+        # UP-1: a request that changes nothing is a mistake, not a quiet success. Sending a field
+        # as null still counts as sending it: that is how description and due_date are cleared.
+        if not self.model_fields_set & {"title", "description", "due_date", "status"}:
+            raise ValueError("send at least one of title, description, due_date or status")
+        return self
 
     @field_validator("title", "status")
     @classmethod
@@ -84,6 +95,7 @@ class TaskOut(BaseModel):
     status: TaskStatus
     created_at: datetime
     updated_at: datetime
+    revision: int
 
 
 class TaskCursorPageOut(BaseModel):

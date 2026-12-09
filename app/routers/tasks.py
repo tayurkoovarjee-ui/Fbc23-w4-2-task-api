@@ -1,9 +1,11 @@
 from typing import Annotated
+from uuid import UUID
 
-from fastapi import APIRouter, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.dependencies import CurrentUserId, TaskServiceDep
 from app.domain import NewTask, TaskStatus
+from app.errors import InvalidIdempotencyKey
 from app.schemas import TaskCreate, TaskCursorPageOut, TaskOut, TaskPageOut, TaskSummaryOut, TaskUpdate
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
@@ -12,13 +14,32 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 # require a token (401 without one) and tells the service whose tasks to use.
 
 
+def idempotency_key(idempotency_key: Annotated[str | None, Header()] = None) -> UUID:
+    """IK-1: the Idempotency-Key header must be there and must be a UUID.
+
+    It is read here rather than declared as a required header so that the answer is the same
+    400 with a clear message as every other error, not a validation list."""
+    if idempotency_key is None:
+        raise InvalidIdempotencyKey("The Idempotency-Key header is required (send a UUID)")
+    try:
+        return UUID(idempotency_key.strip())
+    except ValueError:
+        raise InvalidIdempotencyKey("The Idempotency-Key header must be a valid UUID") from None
+
+
+IdempotencyKey = Annotated[UUID, Depends(idempotency_key)]
+
+
 @router.post("", status_code=201, response_model=TaskOut)
-def create_task(body: TaskCreate, user_id: CurrentUserId, service: TaskServiceDep, response: Response):
+def create_task(
+    body: TaskCreate, user_id: CurrentUserId, service: TaskServiceDep, response: Response, key: IdempotencyKey
+):
     # Turn the validated request into the plain NewTask the service expects.
-    task = service.create(user_id, NewTask(**body.model_dump()))
-    # FR-3: tell the client where the new task lives.
-    response.headers["Location"] = f"/tasks/{task.id}"
-    return task
+    outcome = service.create_once(user_id, key, NewTask(**body.model_dump()))
+    # FR-3: tell the client where the new task lives. A repeat gets the same one, because it is
+    # the same task. (IK-2: same status code and same body, too.)
+    response.headers["Location"] = f"/tasks/{outcome.task.id}"
+    return outcome.task
 
 
 @router.get("", response_model=TaskPageOut)
@@ -74,7 +95,9 @@ def get_task(task_id: int, user_id: CurrentUserId, service: TaskServiceDep):
 def update_task(task_id: int, body: TaskUpdate, user_id: CurrentUserId, service: TaskServiceDep):
     # exclude_unset=True keeps only the fields the client actually sent. That is
     # what makes this a partial update: fields left out are not touched.
-    return service.update(user_id, task_id, body.model_dump(exclude_unset=True))
+    # expected_revision (UP-4) is a condition, not a change, so it is passed on separately.
+    changes = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
+    return service.update(user_id, task_id, changes, body.expected_revision)
 
 
 @router.delete("/{task_id}", status_code=204)

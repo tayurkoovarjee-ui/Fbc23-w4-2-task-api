@@ -1,11 +1,11 @@
 """NR-2 through the real API and a real database."""
 
-from tests.api.helpers import add_task, clock_at, day, long_ago, sign_in
+from tests.api.helpers import add_task, clock_at, day, long_ago, sign_in, with_key
 
 
 def test_s4_a_task_due_yesterday_is_a_400(client):
     h = sign_in(client)
-    r = client.post("/tasks", json={"title": "late", "due_date": day(-1)}, headers=h)
+    r = client.post("/tasks", json={"title": "late", "due_date": day(-1)}, headers=with_key(h))
     assert r.status_code == 400
     assert "earlier than today" in r.json()["message"]
     assert client.get("/tasks", headers=h).json()["total"] == 0  # and nothing was saved
@@ -13,7 +13,7 @@ def test_s4_a_task_due_yesterday_is_a_400(client):
 
 def test_s5_a_task_due_today_is_a_201(client):
     h = sign_in(client)
-    r = client.post("/tasks", json={"title": "today", "due_date": day(0)}, headers=h)
+    r = client.post("/tasks", json={"title": "today", "due_date": day(0)}, headers=with_key(h))
     assert r.status_code == 201
     assert r.json()["due_date"] == day(0)
 
