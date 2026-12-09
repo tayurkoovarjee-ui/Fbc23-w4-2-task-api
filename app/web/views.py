@@ -1,8 +1,10 @@
 """Small helpers for the pages. This is presentation only: no business rules and no SQL."""
 
+from urllib.parse import urlencode
+
 from pydantic import ValidationError
 
-from app.domain import Task, TaskStatus
+from app.domain import Ordering, Task, TaskStatus
 
 STATUS_LABELS = {
     TaskStatus.todo: "To do",
@@ -20,6 +22,10 @@ SORT_OPTIONS = [
     ("status:asc", "Status"),
 ]
 DEFAULT_SORT = "createdAt:desc"
+# How many tasks a screenful can show. The page starts at 5, and the "Tasks per page" menu
+# offers every size in this list. Change the list to change the choices.
+PER_PAGE_STEPS = [5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100]
+DEFAULT_PER_PAGE = PER_PAGE_STEPS[0]
 
 # Fixed texts for the one-off notice after an action. The address carries a short
 # code, never free text, so nobody can put their own words on the page.
@@ -78,3 +84,42 @@ def search_and_sort(tasks: list[Task], search: str, sort: str) -> list[Task]:
     if field == "status":
         return sorted(tasks, key=lambda t: _STATUS_ORDER[t.status], reverse=reverse)
     return sorted(tasks, key=lambda t: (t.created_at, t.id), reverse=reverse)
+
+def parse_per_page(text: str) -> int:
+    """How many tasks per page, from the address. Only the listed sizes are allowed;
+    anything else (a typo, 7, 5000) falls back to the default."""
+    try:
+        size = int(text)
+    except ValueError:
+        return DEFAULT_PER_PAGE
+    return size if size in PER_PAGE_STEPS else DEFAULT_PER_PAGE
+
+
+# The sort menu's values, as an Ordering the repository understands.
+_ORDERINGS = {
+    "createdAt": "created_at",
+    "dueDate": "due_date",
+    "title": "title",
+    "status": "status",
+}
+
+
+def parse_ordering(sort: str) -> Ordering:
+    """The sort menu's choice as an Ordering. An unknown value means the default (newest first)."""
+    field, _, direction = (sort if sort in dict(SORT_OPTIONS) else DEFAULT_SORT).partition(":")
+    return Ordering(_ORDERINGS[field], descending=direction == "desc")
+
+
+def window_url(status: str, q: str, sort: str, per_page: int, *, after: str = "", before: str = "") -> str:
+    """A link to another screenful. It keeps the filters, the search, the sort and the page size.
+    Values that are just the defaults are left out, so the addresses stay short."""
+    params = {
+        "status": status,
+        "q": q,
+        "sort": "" if sort == DEFAULT_SORT else sort,
+        "per_page": "" if per_page == DEFAULT_PER_PAGE else per_page,
+        "after": after,
+        "before": before,
+    }
+    query = urlencode({key: value for key, value in params.items() if value != ""})
+    return "/app?" + query if query else "/app"

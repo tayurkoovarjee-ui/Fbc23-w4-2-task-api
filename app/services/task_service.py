@@ -6,8 +6,9 @@ from datetime import date
 from typing import Any
 
 from app.clock import Clock
-from app.domain import NewTask, Task, TaskPage, TaskStatus, TaskSummary
-from app.errors import InvalidDueDate, InvalidStatusTransition, TaskNotFound
+from app import cursor
+from app.domain import CursorPage, NewTask, Ordering, Task, TaskPage, TaskStatus, TaskSummary, Window
+from app.errors import InvalidCursor, InvalidDueDate, InvalidStatusTransition, TaskNotFound
 from app.repositories.interfaces import TaskRepository
 
 
@@ -36,6 +37,56 @@ class TaskService:
         # NR-1. limit and offset were already range-checked at the edge (the route).
         items, total = self._tasks.page_for_user(user_id, status, limit, offset)
         return TaskPage(items=items, total=total, limit=limit, offset=offset)
+
+    def cursor_page(
+        self, user_id: int, status: TaskStatus | None, limit: int, cursor_text: str | None
+    ) -> CursorPage:
+        # Paging by cursor: "the tasks after the last one you saw". decode() raises
+        # InvalidCursor (a 400) for text that is not a cursor this API made.
+        after = cursor.decode(cursor_text) if cursor_text else None
+        items, more = self._tasks.page_after(user_id, status, limit, after)
+        # Only a full page with more behind it has a next cursor: the last task it shows.
+        return CursorPage(items=items, limit=limit, next_cursor=cursor.encode(items[-1]) if more else None)
+
+    def window(
+        self,
+        user_id: int,
+        status: TaskStatus | None,
+        search: str,
+        ordering: Ordering,
+        limit: int,
+        after_text: str | None = None,
+        before_text: str | None = None,
+    ) -> Window:
+        """One screenful of tasks that can be walked forward and back (the web page).
+
+        With no cursor it is the first page. `after_text` is a next_cursor from an earlier
+        window, `before_text` is a prev_cursor. A cursor that is not valid for this ordering, or
+        that no longer finds anything (its task was deleted, say), falls back to the first page
+        instead of an error, because a person following an old link wants a page, not a 400."""
+        after = before = None
+        try:
+            if after_text:
+                after = cursor.decode_position(after_text, ordering)
+            elif before_text:
+                before = cursor.decode_position(before_text, ordering)
+        except InvalidCursor:
+            pass  # start again from the first page
+
+        tasks, more = self._tasks.page_window(user_id, status, search, ordering, limit, after, before)
+        # Nothing found past the cursor, or walking back hit the start with room to spare:
+        # show the first page instead, so a page is never empty or short for no reason.
+        if (after or before) and (not tasks or (before and not more and len(tasks) < limit)):
+            after = before = None
+            tasks, more = self._tasks.page_window(user_id, status, search, ordering, limit, None, None)
+
+        has_prev = bool(after) or bool(before and more)
+        has_next = bool(before) or more
+        return Window(
+            items=tasks,
+            prev_cursor=cursor.encode_position(ordering, tasks[0]) if tasks and has_prev else None,
+            next_cursor=cursor.encode_position(ordering, tasks[-1]) if tasks and has_next else None,
+        )
 
     def overdue(self, user_id: int) -> list[Task]:
         # NR-3

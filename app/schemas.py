@@ -86,6 +86,16 @@ class TaskOut(BaseModel):
     updated_at: datetime
 
 
+class TaskCursorPageOut(BaseModel):
+    """One page found by cursor. Send next_cursor back as ?cursor= to get the page after
+    this one. It is null on the last page. There is no total: not counting is the point."""
+
+    model_config = ConfigDict(from_attributes=True)
+    items: list[TaskOut]
+    limit: int
+    next_cursor: str | None
+
+
 class TaskPageOut(BaseModel):
     """One page of tasks (NR-1). total counts every task that matches the filter,
     so a client can work out the number of pages: ceil(total / limit)."""

@@ -7,7 +7,7 @@ the difference. Nothing here touches PostgreSQL.
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from app.domain import NewTask, Task, TaskStatus, User
+from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
 from app.errors import EmailAlreadyRegistered, NotAuthenticated
 
 
@@ -65,6 +65,79 @@ class FakeTaskRepository:
         # The total is counted BEFORE cutting, like the SQL count query.
         matching = self.list_for_user(user_id, status)
         return matching[offset : offset + limit], len(matching)
+
+    def page_after(
+        self, user_id: int, status: TaskStatus | None, limit: int, after: Cursor | None
+    ) -> tuple[list[Task], bool]:
+        # The fake does it the plain way: order everything, drop what comes before the
+        # cursor, cut. The SQL version has to do the same with a WHERE clause.
+        def position(due: date | None, task_id: int):
+            return (due is None, due or date.min, task_id)  # due date, empty last, then id
+
+        mine = [t for t in self.tasks.values() if t.user_id == user_id and (status is None or t.status == status)]
+        ordered = sorted(mine, key=lambda t: position(t.due_date, t.id))
+        if after is not None:
+            ordered = [t for t in ordered if position(t.due_date, t.id) > position(after.due_date, after.id)]
+        return ordered[:limit], len(ordered) > limit
+
+    def page_window(
+        self,
+        user_id: int,
+        status: TaskStatus | None,
+        search: str,
+        ordering: Ordering,
+        limit: int,
+        after: Position | None,
+        before: Position | None,
+    ) -> tuple[list[Task], bool]:
+        # The plain way: filter, sort the whole list, find the cursor's place by comparing keys,
+        # cut. The SQL version does the same with WHERE and ORDER BY.
+        rank = {TaskStatus.todo.value: 0, TaskStatus.in_progress.value: 1, TaskStatus.done.value: 2}
+        needle = search.strip().casefold()
+
+        class Backwards:  # compares the other way round, for a descending order
+            def __init__(self, value):
+                self.value = value
+
+            def __lt__(self, other):
+                return other.value < self.value
+
+            def __eq__(self, other):
+                return self.value == other.value
+
+        def sort_value(value):
+            if ordering.field == "due_date":
+                return value if value is not None else date.min
+            if ordering.field == "title":
+                return value.casefold()
+            if ordering.field == "status":
+                return rank[value]
+            return value  # created_at
+
+        def key(value, task_id):
+            undated = ordering.field == "due_date" and value is None  # always last, whichever way
+            shown = sort_value(value)
+            return (undated, Backwards(shown) if ordering.descending else shown, Backwards(task_id) if ordering.descending else task_id)
+
+        def task_key(t: Task):
+            value = {"created_at": t.created_at, "due_date": t.due_date, "title": t.title, "status": t.status.value}[ordering.field]
+            return key(value, t.id)
+
+        mine = [
+            t
+            for t in self.tasks.values()
+            if t.user_id == user_id
+            and (status is None or t.status == status)
+            and (not needle or needle in t.title.casefold() or needle in (t.description or "").casefold())
+        ]
+        ordered = sorted(mine, key=task_key)
+        if after is not None:
+            ordered = [t for t in ordered if task_key(t) > key(after.value, after.id)]
+        if before is not None:
+            ordered = [t for t in ordered if task_key(t) < key(before.value, before.id)]
+        if before is not None:
+            return ordered[-limit:] if limit else [], len(ordered) > limit
+        return ordered[:limit], len(ordered) > limit
 
     def list_overdue(self, user_id: int, today: date) -> list[Task]:
         late = [

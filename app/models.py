@@ -51,8 +51,12 @@ class TaskRow(Base):
         CheckConstraint("status IN ('todo', 'in_progress', 'done')", name="status_valid"),
         CheckConstraint("char_length(btrim(title)) > 0", name="title_not_blank"),
         # Indexes for the two ways tasks are looked up: list by due date, filter by status.
-        Index("ix_tasks_user_id_due_date", "user_id", "due_date"),
+        # The due-date index ends in id, because the list is ordered by due date then id.
+        # Cursor paging can then jump straight to its place in the index.
+        Index("ix_tasks_user_id_due_date_id", "user_id", "due_date", "id"),
         Index("ix_tasks_user_id_status", "user_id", "status"),
+        # The web page's default order is newest first, so give it an index of its own to jump into.
+        Index("ix_tasks_user_id_created_at_id", "user_id", "created_at", "id"),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
