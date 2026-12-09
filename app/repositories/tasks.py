@@ -1,11 +1,34 @@
 from datetime import date
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, literal, select, tuple_
 from sqlalchemy.orm import Session
 
-from app.domain import NewTask, Task, TaskStatus
+from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus
 from app.models import TaskRow
+
+
+# Status sorts in this order (not alphabetically), the same as the status menu on the page.
+_STATUS_RANK = {TaskStatus.todo.value: 0, TaskStatus.in_progress.value: 1, TaskStatus.done.value: 2}
+
+
+def _sort_key(field: str, x):
+    """The value a list is sorted by. x is a column, or a plain value to compare a column with.
+    Title ignores upper and lower case, and status sorts by rank. Both sides of every
+    comparison go through the same database functions, so the order and the comparison agree."""
+    if field == "title":
+        return func.lower(x)
+    if field == "status":
+        return case(_STATUS_RANK, value=x, else_=len(_STATUS_RANK))
+    return x
+
+
+_SORT_COLUMNS = {
+    "created_at": TaskRow.created_at,
+    "due_date": TaskRow.due_date,
+    "title": TaskRow.title,
+    "status": TaskRow.status,
+}
 
 
 def _to_task(row: TaskRow) -> Task:
@@ -71,6 +94,117 @@ class SqlTaskRepository:
             .offset(offset)
         )
         return [_to_task(row) for row in self._session.scalars(query)], total
+
+    def page_after(
+        self, user_id: int, status: TaskStatus | None, limit: int, after: Cursor | None
+    ) -> tuple[list[Task], bool]:
+        where = [TaskRow.user_id == user_id]
+        if status is not None:
+            where.append(TaskRow.status == status.value)
+        # Ask for one row more than the page holds: if it comes back there is a next page,
+        # and no count query is needed.
+        wanted = limit + 1
+        tasks: list[Task] = []
+
+        # Step 1: the tasks WITH a due date, in order (soonest first, then id).
+        # Skipped when the cursor already sits among the undated tasks, which come last.
+        # (due_date, id) > (x, y) compares the pair, so the database can jump straight to
+        # that place in the (user_id, due_date, id) index. Written as one OR condition
+        # instead, it would read every index entry from the start and filter them one by one.
+        if after is None or after.due_date is not None:
+            dated = [*where, TaskRow.due_date.is_not(None)]
+            if after is not None:
+                dated.append(tuple_(TaskRow.due_date, TaskRow.id) > tuple_(after.due_date, after.id))
+            query = select(TaskRow).where(*dated).order_by(TaskRow.due_date.asc(), TaskRow.id.asc()).limit(wanted)
+            tasks = [_to_task(row) for row in self._session.scalars(query)]
+
+        # Step 2: only if the page is not full yet, carry on into the undated tasks, by id.
+        if len(tasks) < wanted:
+            undated = [*where, TaskRow.due_date.is_(None)]
+            if after is not None and after.due_date is None:
+                undated.append(TaskRow.id > after.id)
+            query = select(TaskRow).where(*undated).order_by(TaskRow.id.asc()).limit(wanted - len(tasks))
+            tasks += [_to_task(row) for row in self._session.scalars(query)]
+
+        return tasks[:limit], len(tasks) > limit
+
+    def page_window(
+        self,
+        user_id: int,
+        status: TaskStatus | None,
+        search: str,
+        ordering: Ordering,
+        limit: int,
+        after: Position | None,
+        before: Position | None,
+    ) -> tuple[list[Task], bool]:
+        where = [TaskRow.user_id == user_id]
+        if status is not None:
+            where.append(TaskRow.status == status.value)
+        if search.strip():
+            # icontains is a case-insensitive "contains". autoescape stops a % or _ typed
+            # in the box from acting as a wildcard.
+            where.append(
+                TaskRow.title.icontains(search.strip(), autoescape=True)
+                | TaskRow.description.icontains(search.strip(), autoescape=True)
+            )
+
+        backward = before is not None
+        position = before if backward else after
+        # Going backward is the same query with the direction flipped, then the rows turned around.
+        descending = ordering.descending != backward
+        wanted = limit + 1
+        field = ordering.field
+        column = _SORT_COLUMNS[field]
+
+        # The list is in one or two parts, in this order. Tasks without a due date are a part of
+        # their own because they always come last and cannot be compared with "<" or ">".
+        parts = ["dated", "undated"] if field == "due_date" else ["all"]
+        if backward:
+            parts.reverse()
+        cursor_part = None
+        if position is not None:
+            cursor_part = "undated" if field == "due_date" and position.value is None else (
+                "dated" if field == "due_date" else "all"
+            )
+
+        tasks: list[Task] = []
+        for part in parts:
+            if len(tasks) >= wanted:
+                break
+            conditions = list(where)
+            if part == "dated":
+                conditions.append(TaskRow.due_date.is_not(None))
+            elif part == "undated":
+                conditions.append(TaskRow.due_date.is_(None))
+
+            if position is not None:
+                # Where this part sits compared with the cursor's part, in the list's own order.
+                order = ["dated", "undated"] if field == "due_date" else ["all"]
+                relation = order.index(part) - order.index(cursor_part)
+                if (relation < 0) != backward and relation != 0:
+                    continue  # this part is entirely on the wrong side of the cursor
+                if relation == 0:
+                    if part == "undated":
+                        conditions.append(TaskRow.id < position.id if descending else TaskRow.id > position.id)
+                    else:
+                        here = tuple_(_sort_key(field, column), TaskRow.id)
+                        there = tuple_(_sort_key(field, literal(position.value, column.type)), position.id)
+                        conditions.append(here < there if descending else here > there)
+
+            if part == "undated":
+                ordered = [TaskRow.id.desc() if descending else TaskRow.id.asc()]
+            else:
+                key = _sort_key(field, column)
+                ordered = [key.desc(), TaskRow.id.desc()] if descending else [key.asc(), TaskRow.id.asc()]
+            query = select(TaskRow).where(*conditions).order_by(*ordered).limit(wanted - len(tasks))
+            tasks += [_to_task(row) for row in self._session.scalars(query)]
+
+        more = len(tasks) > limit
+        tasks = tasks[:limit]
+        if backward:
+            tasks.reverse()
+        return tasks, more
 
     def list_overdue(self, user_id: int, today: date) -> list[Task]:
         # "due_date < today" is never true for a NULL date, so undated tasks are left out.

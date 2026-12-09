@@ -7,7 +7,7 @@ knows which one it was given.
 from datetime import date
 from typing import Any, Protocol
 
-from app.domain import NewTask, Task, TaskStatus, User
+from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
 
 
 # A Protocol is a list of methods an object must have. Any class with matching
@@ -33,6 +33,27 @@ class TaskRepository(Protocol):
     def page_for_user(
         self, user_id: int, status: TaskStatus | None, limit: int, offset: int
     ) -> tuple[list[Task], int]: ...
+
+    # Cursor paging: up to `limit` tasks that come after `after` (or from the start when
+    # it is None), and whether more remain after them. No total, no offset.
+    def page_after(
+        self, user_id: int, status: TaskStatus | None, limit: int, after: Cursor | None
+    ) -> tuple[list[Task], bool]: ...
+
+    # A screenful of tasks in any of the sort orders, walking forward (tasks after `after`) or
+    # backward (tasks before `before`), with an optional text search. Only one of the two
+    # positions is given, or neither for the start. Returns up to `limit` tasks, always in the
+    # list's own order, and whether more remain in the direction travelled. No total.
+    def page_window(
+        self,
+        user_id: int,
+        status: TaskStatus | None,
+        search: str,
+        ordering: Ordering,
+        limit: int,
+        after: Position | None,
+        before: Position | None,
+    ) -> tuple[list[Task], bool]: ...
 
     # NR-3: a due date before "today" and a status that is not done, oldest due date first.
     def list_overdue(self, user_id: int, today: date) -> list[Task]: ...

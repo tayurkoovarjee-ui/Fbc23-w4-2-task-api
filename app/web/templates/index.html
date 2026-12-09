@@ -18,8 +18,10 @@
   <section aria-labelledby="list-heading" class="card">
     <h2 id="list-heading">Your tasks</h2>
 
-    {# The filters are a normal GET form: the choices go into the address and the page reloads. #}
-    <form class="filters" method="get" action="/app">
+    {# The filters are a normal GET form: the choices go into the address and the page reloads.
+       With JavaScript on, changing any choice sends the form by itself (static/filters.js), so there is
+       no Apply button. Without JavaScript the Apply button is still there. #}
+    <form class="filters" method="get" action="/app" data-auto-submit>
       <div class="field">
         <label for="filter-status">Show</label>
         <select id="filter-status" name="status">
@@ -41,8 +43,16 @@
           {% endfor %}
         </select>
       </div>
+      <div class="field">
+        <label for="per-page-size">Tasks per page</label>
+        <select id="per-page-size" name="per_page">
+          {% for size in size_options %}
+          <option value="{{ size }}" {% if size == per_page %}selected{% endif %}>{{ size }}</option>
+          {% endfor %}
+        </select>
+      </div>
       <div class="actions">
-        <button type="submit" class="btn">Apply</button>
+        <noscript><button type="submit" class="btn">Apply</button></noscript>
         {% if is_filtered %}<a class="btn btn-link" href="/app">Clear</a>{% endif %}
       </div>
     </form>
@@ -85,6 +95,18 @@
       </li>
       {% endfor %}
     </ul>
+
+    {# Previous and Next only appear when there is somewhere to go. They keep the filters, the search,
+       the sort and the page size. There are no page numbers: the list is paged by cursor, which never
+       counts the tasks, so "page 3 of 20" is not something it can know. #}
+    {% if prev_url or next_url %}
+    <nav class="pager" aria-label="Pages of tasks">
+      {% if prev_url %}<a class="btn" href="{{ prev_url }}" rel="prev">Previous</a>{% endif %}
+      <span class="muted" role="status">Showing {{ tasks|length }} task{{ "" if tasks|length == 1 else "s" }}</span>
+      {% if next_url %}<a class="btn" href="{{ next_url }}" rel="next">Next</a>{% endif %}
+    </nav>
+    {% endif %}
   </section>
 </main>
+<script src="/static/filters.js" defer></script>
 {% endblock %}

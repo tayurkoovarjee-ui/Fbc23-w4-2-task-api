@@ -50,6 +50,61 @@ class TaskPage:
 
 
 @dataclass(frozen=True)
+class Cursor:
+    """A position in the task list: the last task the client has seen.
+
+    The list is ordered by due date (tasks without one last), then id, so these two
+    values are enough to say "give me everything after this task"."""
+
+    due_date: date | None
+    id: int
+
+
+@dataclass(frozen=True)
+class Ordering:
+    """How a list is sorted: a field, and which way. Used for paging by cursor with a sort menu.
+
+    Ties are always broken by id, going the same way, so the order is the same every time.
+    Tasks without a due date always come last, whichever way the due date is sorted."""
+
+    field: str  # "created_at", "due_date", "title" or "status"
+    descending: bool = False
+
+    @property
+    def name(self) -> str:
+        return f"{self.field}:{'desc' if self.descending else 'asc'}"
+
+
+@dataclass(frozen=True)
+class Position:
+    """A place in a list sorted by some Ordering: the sort value of one task, and its id."""
+
+    value: object  # a datetime, a date, a title or a status text, depending on the Ordering (None: no due date)
+    id: int
+
+
+@dataclass(frozen=True)
+class Window:
+    """One screenful of a list that can be walked in both directions, by cursor.
+
+    prev_cursor and next_cursor are None when there is nothing before or after this page."""
+
+    items: list[Task]
+    prev_cursor: str | None
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
+class CursorPage:
+    """One page found by cursor. No total on purpose: counting every row is exactly
+    the work this way of paging avoids. next_cursor is None on the last page."""
+
+    items: list[Task]
+    limit: int
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
 class TaskSummary:
     """The signed-in user's task counts (NR-4)."""
 

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Query, Response
 
 from app.dependencies import CurrentUserId, TaskServiceDep
 from app.domain import NewTask, TaskStatus
-from app.schemas import TaskCreate, TaskOut, TaskPageOut, TaskSummaryOut, TaskUpdate
+from app.schemas import TaskCreate, TaskCursorPageOut, TaskOut, TaskPageOut, TaskSummaryOut, TaskUpdate
 
 router = APIRouter(prefix="/tasks", tags=["tasks"])
 
@@ -35,6 +35,20 @@ def list_tasks(
     # query string (?status=done). Typing it as TaskStatus means ?status=banana
     # fails validation and becomes a 400.
     return service.page(user_id, status, limit, offset)
+
+
+# Paging by cursor, for long lists. GET /tasks (above) is the offset version the brief asks
+# for and stays as it is. This one must also come before /{task_id}, like /overdue.
+@router.get("/cursor", response_model=TaskCursorPageOut)
+def list_tasks_by_cursor(
+    user_id: CurrentUserId,
+    service: TaskServiceDep,
+    status: TaskStatus | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 10,
+    # Leave it out for the first page. After that, send back the next_cursor you were given.
+    cursor: str | None = None,
+):
+    return service.cursor_page(user_id, status, limit, cursor)
 
 
 # /overdue and /summary MUST come before /{task_id}. FastAPI tries routes in the

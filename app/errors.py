@@ -48,6 +48,12 @@ class InvalidDueDate(AppError):
     message = "Due date cannot be earlier than today"
 
 
+class InvalidCursor(AppError):
+    # The cursor text was not one this API handed out (cut short, edited, or made up).
+    status_code = 400
+    message = "Invalid cursor"
+
+
 class InvalidStatusTransition(AppError):
     # FR-8
     status_code = 409

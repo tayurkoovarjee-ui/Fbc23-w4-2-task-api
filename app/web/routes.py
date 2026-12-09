@@ -102,22 +102,34 @@ def logout():
 NEW_TASK_DEFAULTS = {"title": "", "description": "", "due_date": "", "status": TaskStatus.todo.value}
 
 
-def task_page(request: Request, user, service, *, status: str = "", q: str = "", sort: str = "", notice: str = "",
-              values=None, errors=None, form_error: str = "", status_code: int = 200):
+def task_page(request: Request, user, service, *, status: str = "", q: str = "", sort: str = "", after: str = "",
+              before: str = "", per_page: int = views.DEFAULT_PER_PAGE, notice: str = "", values=None, errors=None,
+              form_error: str = "", status_code: int = 200):
     """Builds the main page. Used by the normal GET and by a failed 'add task'."""
     try:
         status_filter = TaskStatus(status) if status else None
     except ValueError:
         status_filter = None  # an unknown value in the address is simply ignored
-    tasks = views.search_and_sort(service.list(user.id, status_filter), q, sort)
+    shown_status = status_filter.value if status_filter else ""
+    shown_sort = sort if sort in dict(views.SORT_OPTIONS) else views.DEFAULT_SORT
+    # One screenful, found by cursor: the database jumps to where the last page ended instead of
+    # counting through every task before it. There is no "page 3 of 20", because that would need a count.
+    window = service.window(
+        user.id, status_filter, q, views.parse_ordering(shown_sort), per_page, after_text=after, before_text=before
+    )
     return render(
         request,
         "index.html",
         status_code,
         user=user,
-        tasks=tasks,
+        tasks=window.items,
         today=service.today(),  # the same clock the API uses, so the page and the rules agree
-        filters={"status": status_filter.value if status_filter else "", "q": q, "sort": sort or views.DEFAULT_SORT},
+        filters={"status": shown_status, "q": q, "sort": shown_sort},
+        per_page=per_page,
+        prev_url=views.window_url(shown_status, q, shown_sort, per_page, before=window.prev_cursor) if window.prev_cursor else "",
+        next_url=views.window_url(shown_status, q, shown_sort, per_page, after=window.next_cursor) if window.next_cursor else "",
+        size_options=views.PER_PAGE_STEPS,  # the choices in the "Tasks per page" menu
+        smallest_size=views.DEFAULT_PER_PAGE,
         is_filtered=bool(status_filter or q.strip()),
         notice=views.NOTICES.get(notice, ""),
         values=values or NEW_TASK_DEFAULTS,
@@ -130,8 +142,9 @@ def task_page(request: Request, user, service, *, status: str = "", q: str = "",
 
 @router.get("")
 def tasks_page(request: Request, user: CurrentUser, service: TaskServiceDep, status: str = "", q: str = "",
-               sort: str = "", msg: str = ""):
-    return task_page(request, user, service, status=status, q=q, sort=sort, notice=msg)
+               sort: str = "", after: str = "", before: str = "", per_page: str = "", msg: str = ""):
+    return task_page(request, user, service, status=status, q=q, sort=sort, after=after, before=before,
+                     per_page=views.parse_per_page(per_page), notice=msg)
 
 
 def clean_task_form(title: str, description: str, due_date: str, status: str) -> dict:
