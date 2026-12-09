@@ -37,6 +37,7 @@ class Task:
     status: TaskStatus
     created_at: datetime
     updated_at: datetime
+    revision: int = 1  # 1 when created, +1 on every successful update (Week 5, UP-2)
 
 
 @dataclass(frozen=True)
@@ -123,3 +124,16 @@ class NewTask:
     description: str | None = None
     due_date: date | None = None
     status: TaskStatus = TaskStatus.todo  # FR-3: defaults to todo
+
+
+@dataclass(frozen=True)
+class CreateOutcome:
+    """The result of a create that carries an Idempotency-Key (Week 5).
+
+    `task` is the task the client should be shown: the new one, or, for a repeat, the snapshot of
+    what it was told the first time. `replayed` says this was a repeat. `mismatch` says the key
+    had been used with different content, and then there is no task."""
+
+    task: Task | None
+    replayed: bool = False
+    mismatch: bool = False

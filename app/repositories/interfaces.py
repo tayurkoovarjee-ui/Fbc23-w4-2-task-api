@@ -4,10 +4,12 @@ The SQL classes and the test fakes both satisfy these shapes, so a service never
 knows which one it was given.
 """
 
+from collections.abc import Callable
 from datetime import date
 from typing import Any, Protocol
+from uuid import UUID
 
-from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
+from app.domain import CreateOutcome, Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
 
 
 # A Protocol is a list of methods an object must have. Any class with matching
@@ -63,6 +65,22 @@ class TaskRepository(Protocol):
 
     def count_overdue(self, user_id: int, today: date) -> int: ...
 
-    def update(self, user_id: int, task_id: int, changes: dict[str, Any]) -> Task | None: ...
+    # Week 5, IK-2 to IK-5. Create a task for a request that carries an Idempotency-Key, as one
+    # all-or-nothing step: the key is claimed, `before_create()` runs (it may raise to refuse the
+    # request), the task is made, and the key is saved with a copy of the response. If anything
+    # fails, nothing is kept. If the key was already used, no task is made: the answer is the saved
+    # one (same `fingerprint`) or a mismatch (different `fingerprint`). Safe when many requests
+    # with the same key arrive at the same moment: exactly one of them creates the task.
+    def add_once(
+        self, user_id: int, key: UUID, fingerprint: str, new: NewTask, before_create: Callable[[], None]
+    ) -> CreateOutcome: ...
+
+    # Week 5, UP-2 and UP-3. Change a task as one step that nobody else can interleave with.
+    # The task is locked, `check(current)` is called with its latest state (it raises to refuse the
+    # update), the changes are applied, and the revision goes up by exactly 1. Returns the task as
+    # that update left it, or None if there is no such task for this user.
+    def update(
+        self, user_id: int, task_id: int, changes: dict[str, Any], check: Callable[[Task], None]
+    ) -> Task | None: ...
 
     def delete(self, user_id: int, task_id: int) -> bool: ...

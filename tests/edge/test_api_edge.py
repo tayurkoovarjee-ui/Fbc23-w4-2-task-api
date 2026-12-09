@@ -6,6 +6,8 @@ import os
 os.environ.setdefault("DATABASE_URL", "postgresql+psycopg://unused:unused@localhost:5432/unused")
 os.environ.setdefault("JWT_SECRET", "test-secret-test-secret-test-secret-123")
 
+import uuid
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -58,7 +60,7 @@ def test_tasks_need_a_token(client):
 
 
 def test_create_returns_201_and_a_location_header(client):
-    r = client.post("/tasks", json={"title": "Hello"}, headers=auth_header(client))
+    r = client.post("/tasks", json={"title": "Hello"}, headers={**auth_header(client), "Idempotency-Key": str(uuid.uuid4())})
     assert r.status_code == 201
     assert r.headers["location"] == f"/tasks/{r.json()['id']}"
 
@@ -69,7 +71,7 @@ def test_unknown_status_filter_is_a_400(client):
 
 def test_reopening_a_done_task_is_a_409(client):
     h = auth_header(client)
-    task = client.post("/tasks", json={"title": "x", "status": "done"}, headers=h).json()
+    task = client.post("/tasks", json={"title": "x", "status": "done"}, headers={**h, "Idempotency-Key": str(uuid.uuid4())}).json()
     r = client.patch(f"/tasks/{task['id']}", json={"status": "todo"}, headers=h)
     assert r.status_code == 409
 

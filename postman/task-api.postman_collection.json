@@ -28,6 +28,14 @@
     {
       "key": "dueDate",
       "value": ""
+    },
+    {
+      "key": "idemKey",
+      "value": ""
+    },
+    {
+      "key": "firstResponse",
+      "value": ""
     }
   ],
   "item": [
@@ -325,7 +333,9 @@
             "type": "text/javascript",
             "exec": [
               "// NR-2: a due date in the past is refused, so use a date a week from now (UTC).",
-              "pm.collectionVariables.set(\"dueDate\", new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().slice(0, 10));"
+              "pm.collectionVariables.set(\"dueDate\", new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString().slice(0, 10));",
+              "// IK-1: every create needs a fresh key. Keep it, so the next requests can send it again.",
+              "pm.collectionVariables.set(\"idemKey\", pm.variables.replaceIn(\"{{$guid}}\"));"
             ]
           }
         },
@@ -337,7 +347,163 @@
               "pm.test(\"201 created\", () => pm.response.to.have.status(201));",
               "pm.test(\"defaults to todo\", () => pm.expect(pm.response.json().status).to.eql(\"todo\"));",
               "pm.test(\"Location header points at the task\", () => pm.expect(pm.response.headers.get(\"Location\")).to.eql(\"/tasks/\" + pm.response.json().id));",
-              "pm.collectionVariables.set(\"taskId\", pm.response.json().id);"
+              "pm.test(\"revision starts at 1 (UP-2)\", () => pm.expect(pm.response.json().revision).to.eql(1));",
+              "pm.collectionVariables.set(\"taskId\", pm.response.json().id);",
+              "pm.collectionVariables.set(\"firstResponse\", pm.response.text());"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{idemKey}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/tasks",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "tasks"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"Write the README\",\n  \"due_date\": \"{{dueDate}}\"\n}"
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Create task: repeat with the same key -> same answer (IK-2)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"201 again\", () => pm.response.to.have.status(201));",
+              "pm.test(\"same body as the first answer\", () => pm.expect(pm.response.text()).to.eql(pm.collectionVariables.get(\"firstResponse\")));",
+              "pm.test(\"same task, not a new one\", () => pm.expect(pm.response.json().id).to.eql(pm.collectionVariables.get(\"taskId\")));"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{idemKey}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/tasks",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "tasks"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"Write the README\",\n  \"due_date\": \"{{dueDate}}\"\n}"
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Create task: same key, different title -> 422 (IK-3)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"422\", () => pm.response.to.have.status(422));",
+              "pm.test(\"message says why\", () => pm.expect(pm.response.json().message).to.include(\"different content\"));"
+            ]
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{idemKey}}"
+          }
+        ],
+        "url": {
+          "raw": "{{baseUrl}}/tasks",
+          "host": [
+            "{{baseUrl}}"
+          ],
+          "path": [
+            "tasks"
+          ]
+        },
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"title\": \"A different title\"\n}"
+        },
+        "auth": {
+          "type": "bearer",
+          "bearer": [
+            {
+              "key": "token",
+              "value": "{{token}}",
+              "type": "string"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "Create task: no Idempotency-Key -> 400 (IK-1)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "type": "text/javascript",
+            "exec": [
+              "pm.test(\"400\", () => pm.response.to.have.status(400));",
+              "pm.test(\"message names the header\", () => pm.expect(pm.response.json().message).to.include(\"Idempotency-Key\"));"
             ]
           }
         }
@@ -361,7 +527,7 @@
         },
         "body": {
           "mode": "raw",
-          "raw": "{\n  \"title\": \"Write the README\",\n  \"due_date\": \"{{dueDate}}\"\n}"
+          "raw": "{\n  \"title\": \"No key\"\n}"
         },
         "auth": {
           "type": "bearer",
@@ -395,6 +561,10 @@
           {
             "key": "Content-Type",
             "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
           }
         ],
         "url": {
@@ -441,6 +611,10 @@
           {
             "key": "Content-Type",
             "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
           }
         ],
         "url": {
@@ -815,6 +989,10 @@
           {
             "key": "Content-Type",
             "value": "application/json"
+          },
+          {
+            "key": "Idempotency-Key",
+            "value": "{{$guid}}"
           }
         ],
         "url": {

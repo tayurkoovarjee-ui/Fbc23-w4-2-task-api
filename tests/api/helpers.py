@@ -1,6 +1,7 @@
 """Small helpers so each API test reads as the story it tells."""
 
 from contextlib import contextmanager
+import uuid
 from datetime import datetime, timedelta
 
 from tests.fakes import FakeClock
@@ -20,8 +21,18 @@ def sign_in(client, email: str = "a@example.com") -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
+def new_key() -> str:
+    """A fresh Idempotency-Key. Every genuinely new task carries a new one (Week 5, IK-1)."""
+    return str(uuid.uuid4())
+
+
+def with_key(headers: dict, key: str | None = None) -> dict:
+    """The sign-in header plus an Idempotency-Key, which creating a task now needs."""
+    return {**headers, "Idempotency-Key": key or new_key()}
+
+
 def add_task(client, headers: dict, title: str, **fields) -> dict:
-    r = client.post("/tasks", json={"title": title, **fields}, headers=headers)
+    r = client.post("/tasks", json={"title": title, **fields}, headers=with_key(headers))
     assert r.status_code == 201, r.text
     return r.json()
 

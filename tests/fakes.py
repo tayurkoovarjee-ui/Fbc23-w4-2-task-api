@@ -4,10 +4,12 @@ They satisfy the same Protocols as the real classes, so the services cannot tell
 the difference. Nothing here touches PostgreSQL.
 """
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
-from app.domain import Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
+from app.domain import CreateOutcome, Cursor, NewTask, Ordering, Position, Task, TaskStatus, User
 from app.errors import EmailAlreadyRegistered, NotAuthenticated
 
 
@@ -38,6 +40,8 @@ class FakeTaskRepository:
         # A dictionary stands in for the tasks table, keyed by id.
         self.tasks: dict[int, Task] = {}
         self._next_id = 1
+        # (user_id, key) -> (fingerprint, the task as first answered). Mimics the idempotency_keys table.
+        self.keys: dict[tuple[int, UUID], tuple[str, Task]] = {}
 
     def add(self, user_id: int, new: NewTask) -> Task:
         now = datetime.now(UTC)
@@ -154,12 +158,29 @@ class FakeTaskRepository:
     def count_overdue(self, user_id: int, today: date) -> int:
         return len(self.list_overdue(user_id, today))
 
-    def update(self, user_id: int, task_id: int, changes: dict[str, Any]) -> Task | None:
+    def add_once(
+        self, user_id: int, key: UUID, fingerprint: str, new: NewTask, before_create: Callable[[], None]
+    ) -> CreateOutcome:
+        # One thread at a time, so no race here. The real behaviour is tested on PostgreSQL.
+        saved = self.keys.get((user_id, key))
+        if saved is not None:
+            if saved[0] != fingerprint:
+                return CreateOutcome(task=None, mismatch=True)
+            return CreateOutcome(task=saved[1], replayed=True)
+        before_create()  # may raise: then nothing below runs, so no key is left behind
+        task = self.add(user_id, new)
+        self.keys[(user_id, key)] = (fingerprint, task)
+        return CreateOutcome(task=task)
+
+    def update(
+        self, user_id: int, task_id: int, changes: dict[str, Any], check: Callable[[Task], None]
+    ) -> Task | None:
         task = self.get(user_id, task_id)
         if task is None:
             return None
+        check(task)
         # Tasks are frozen, so build a new one: old values, then the changes on top.
-        updated = Task(**{**task.__dict__, **changes, "updated_at": datetime.now(UTC)})
+        updated = Task(**{**task.__dict__, **changes, "updated_at": datetime.now(UTC), "revision": task.revision + 1})
         self.tasks[task_id] = updated
         return updated
 

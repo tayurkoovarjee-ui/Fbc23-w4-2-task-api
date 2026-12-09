@@ -2,13 +2,23 @@
 # which would otherwise hide the built-in list in "-> list[Task]" below it.
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date
 from typing import Any
+from uuid import UUID
 
 from app.clock import Clock
 from app import cursor
-from app.domain import CursorPage, NewTask, Ordering, Task, TaskPage, TaskStatus, TaskSummary, Window
-from app.errors import InvalidCursor, InvalidDueDate, InvalidStatusTransition, TaskNotFound
+from app.domain import CreateOutcome, CursorPage, NewTask, Ordering, Task, TaskPage, TaskStatus, TaskSummary, Window
+from app.errors import (
+    IdempotencyKeyReused,
+    InvalidCursor,
+    InvalidDueDate,
+    InvalidStatusTransition,
+    RevisionConflict,
+    TaskNotFound,
+)
 from app.repositories.interfaces import TaskRepository
 
 
@@ -28,6 +38,18 @@ class TaskService:
         # NR-2: a new task cannot start out already late.
         self._reject_past(new.due_date)
         return self._tasks.add(user_id, new)
+
+    def create_once(self, user_id: int, key: UUID, new: NewTask) -> CreateOutcome:
+        """Create a task for a request that carries an Idempotency-Key (Week 5, IK-2 to IK-5).
+
+        Sending the same request again with the same key does not make a second task: it
+        gets back what the first one got. The same key with different content is refused (IK-3)."""
+        # The due date rule only runs when a task is really being made. A repeat of a request that
+        # worked yesterday must still get its old answer, even though its due date is now in the past.
+        outcome = self._tasks.add_once(user_id, key, _fingerprint(new), new, lambda: self._reject_past(new.due_date))
+        if outcome.mismatch:
+            raise IdempotencyKeyReused()
+        return outcome
 
     def list(self, user_id: int, status: TaskStatus | None = None) -> list[Task]:
         # Every task, no paging. The web pages use this; the API uses page().
@@ -111,22 +133,32 @@ class TaskService:
             raise TaskNotFound()
         return task
 
-    def update(self, user_id: int, task_id: int, changes: dict[str, Any]) -> Task:
-        # Fetching first also does the ownership check and gives us the current status.
-        current = self.get(user_id, task_id)
-        # FR-8: a finished task cannot be reopened as todo. The rule is here
-        # because it is a business rule, so it is the same whichever route or
-        # database is used. (done -> in_progress is allowed.)
-        if current.status == TaskStatus.done and changes.get("status") == TaskStatus.todo:
-            raise InvalidStatusTransition()
-        # NR-2: only a due date that is being CHANGED has to be today or later. Sending
-        # back the date the task already has (the web edit form does) is not a change,
-        # and neither is clearing it. So a late task can still be renamed or finished.
-        if "due_date" in changes and changes["due_date"] != current.due_date:
-            self._reject_past(changes["due_date"])
-        updated = self._tasks.update(user_id, task_id, changes)
+    def update(
+        self, user_id: int, task_id: int, changes: dict[str, Any], expected_revision: int | None = None
+    ) -> Task:
+        # The rules run inside the repository, while it holds the task's lock, so they are checked
+        # against the task as it is at that moment and not as it was a moment ago (Week 5). Reading
+        # the task first and updating after would let another request change it in between.
+        def check(current: Task) -> None:
+            # UP-4: the client says which revision it meant to change. If the task has moved on,
+            # change nothing. Without expected_revision the update just goes on top of the latest one.
+            if expected_revision is not None and current.revision != expected_revision:
+                raise RevisionConflict()
+            # FR-8: a finished task cannot be reopened as todo. The rule is here
+            # because it is a business rule, so it is the same whichever route or
+            # database is used. (done -> in_progress is allowed.)
+            if current.status == TaskStatus.done and changes.get("status") == TaskStatus.todo:
+                raise InvalidStatusTransition()
+            # NR-2: only a due date that is being CHANGED has to be today or later. Sending
+            # back the date the task already has (the web edit form does) is not a change,
+            # and neither is clearing it. So a late task can still be renamed or finished.
+            if "due_date" in changes and changes["due_date"] != current.due_date:
+                self._reject_past(changes["due_date"])
+
+        updated = self._tasks.update(user_id, task_id, changes, check)
         if updated is None:
-            raise TaskNotFound()  # deleted between the two calls
+            # Same answer whether it does not exist or belongs to someone else.
+            raise TaskNotFound()
         return updated
 
     def delete(self, user_id: int, task_id: int) -> None:
@@ -138,3 +170,16 @@ class TaskService:
         # "<" and not "<=": a task due today is fine (S-5).
         if due_date is not None and due_date < today:
             raise InvalidDueDate(f"Due date cannot be earlier than today ({today.isoformat()}, UTC)")
+
+
+def _fingerprint(new: NewTask) -> str:
+    """What counts as "the same content" for an Idempotency-Key (decision record 0007):
+    the four things a create request can set, after validation has trimmed the title.
+    Written in a fixed order and format, so the same request always gives the same hash."""
+    content = {
+        "title": new.title,
+        "description": new.description,
+        "due_date": new.due_date.isoformat() if new.due_date else None,
+        "status": new.status.value,
+    }
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()

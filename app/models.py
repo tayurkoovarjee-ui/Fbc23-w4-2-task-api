@@ -1,5 +1,6 @@
 """Database tables. Only the repositories and Alembic import this file."""
 
+import uuid
 from datetime import date, datetime
 
 from sqlalchemy import (
@@ -8,11 +9,14 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     String,
     Text,
+    Uuid,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 # Gives every constraint and index a predictable name. Without this the database
@@ -68,7 +72,31 @@ class TaskRow(Base):
     due_date: Mapped[date | None] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(20), server_default="todo")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Week 5 (UP-2). 1 when the task is created, and +1 for every successful update, whatever
+    # the number of fields it changed. Only the repository changes it, while it holds the row's lock.
+    revision: Mapped[int] = mapped_column(Integer, server_default="1")
     # onupdate refreshes this every time the row is changed.
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+class IdempotencyKeyRow(Base):
+    """A create request that has already succeeded (Week 5, IK-2 to IK-5).
+
+    The primary key is (user_id, key): a key belongs to one user, so two users can use the same
+    value (IK-4), and the database itself refuses a second row with the same pair, which is what
+    makes two simultaneous requests with one key safe.
+    A row is only ever committed together with the task it made, in the same transaction, so a
+    failed create leaves no row behind (IK-5)."""
+
+    __tablename__ = "idempotency_keys"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    key: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    # A hash of the content the key was first used with. A repeat with another hash is a 422 (IK-3).
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    # What the client was first told, so a repeat can be answered with the same thing (IK-2).
+    status_code: Mapped[int] = mapped_column(Integer)
+    response: Mapped[dict] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

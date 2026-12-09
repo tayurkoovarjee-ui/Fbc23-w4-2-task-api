@@ -58,3 +58,21 @@ class InvalidStatusTransition(AppError):
     # FR-8
     status_code = 409
     message = "A task that is done cannot be moved back to todo"
+
+
+class InvalidIdempotencyKey(AppError):
+    # IK-1: the header is missing, or is not a UUID.
+    status_code = 400
+    message = "Idempotency-Key header is required and must be a UUID"
+
+
+class IdempotencyKeyReused(AppError):
+    # IK-3: a key that already made a task came again with different content.
+    status_code = 422
+    message = "This Idempotency-Key was already used with different content"
+
+
+class RevisionConflict(AppError):
+    # UP-4: the client said which revision it was changing, and the task has moved on.
+    status_code = 409
+    message = "The task has changed since the revision you sent"
